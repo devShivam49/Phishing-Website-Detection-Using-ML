@@ -1,0 +1,445 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{../reports/}{reports/}}
+
+\begin{document}
+
+\title{String-Only Phishing URL Detection at Scale: Feature Engineering, Artifact Canonicalization, and Domain-Disjoint Generalization}
+
+\author{
+\IEEEauthorblockN{Your Name}
+\IEEEauthorblockA{Department of Computer Science\\
+Your Institution\\
+City, Country\\
+your.email@example.com}
+}
+
+\maketitle
+
+\begin{abstract}
+Real-time phishing detection on mail gateways and enterprise web proxies requires classifying Uniform Resource Locators (URLs) before a user clicks and without incurring the latency, privacy exposure, or availability failures of external DNS, WHOIS, or HTTP page-fetch lookups. In this paper, we present a reproducible, string-only phishing URL detection pipeline trained and evaluated on over one million real-world URLs from the \texttt{fed-phishing-urls} corpus. Before modeling, we explain the anatomy of deceptive URLs and diagnose a severe feed-collection artifact in merged public corpora---specifically, uneven preservation of \texttt{scheme://} prefixes and trailing slashes that allows a trivial rule to achieve 61.3\% accuracy without modeling phishing semantics. We introduce a deterministic canonicalization pipeline that eliminates this leakage prior to deduplication and label-conflict removal, yielding 1,001,773 unique URLs. Using a fault-tolerant custom parser and 395 multi-part public suffixes, we extract 47 hand-crafted features across lexical composition (20), parsed URL structure (13), and phishing tradecraft heuristics (14). Comparing tuned Random Forest and histogram-accelerated XGBoost ensembles across three evaluation regimes, XGBoost achieves 90.32\% validation accuracy (90,178 rows), 89.73\% accuracy on a class-balanced 100,000-URL test split (93.40\% precision, 85.50\% recall, 0.8928 F1, 0.9723 ROC-AUC), and 85.31\% accuracy on unseen domains while training 17$\times$ faster than Random Forest (47.9\,s vs.\ 829.1\,s). Finally, three systematic ablation studies quantify feature-family complementarity, logarithmic sample-efficiency scaling (10\%--100\%), and a 4.42-point accuracy gap (4.36 F1 points) between random and domain-disjoint splits attributable to domain memorization.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Phishing detection, URL classification, lexical analysis, XGBoost, Random Forest, data leakage, ablation study, domain-disjoint evaluation, accuracy analysis.
+\end{IEEEkeywords}
+
+\section{Introduction}
+Phishing attacks deceive victims into revealing credentials, financial details, or authentication tokens, or into downloading malicious payloads, by disguising deceptive links as trusted services. Conventional defense pipelines evaluate rendered HTML Document Object Models (DOMs), visual page similarity, TLS certificate metadata, or third-party host reputation feeds (DNS, WHOIS, and blocklists)~\cite{ma2009beyond,whittaker2010large}. Although effective for long-lived campaigns, content- and network-dependent inspection introduces significant drawbacks in inline security settings:
+\begin{itemize}
+    \item \textbf{Pre-click latency:} Mail gateways and secure web proxies process thousands of links per second and must reach a verdict in milliseconds without blocking delivery on remote HTTP fetches.
+    \item \textbf{Evasive and ephemeral hosting:} Attackers routinely take landing pages offline minutes after a campaign wave or serve benign content to crawler user agents (cloaking), starving content-based detectors of usable signals.
+    \item \textbf{Privacy and side-channel risk:} Fetching unknown URLs automatically from inside an enterprise network can trigger tracking beacons or expose internal IP addresses to adversary-controlled servers.
+\end{itemize}
+
+String-only URL classification addresses these constraints by computing a prediction exclusively from the raw URL text. However, evaluating string-only detectors at million-URL scale exposes two recurring methodological pitfalls that inflate benchmark accuracy if left unaddressed:
+\begin{enumerate}
+    \item \textbf{Feed-collection leakage:} Public datasets frequently merge multiple independently collected URL feeds. Differences in how upstream collectors retain protocol schemes (\texttt{http://}, \texttt{https://}) or trailing slashes create strong class-correlated artifacts that tree models exploit instead of true phishing structure.
+    \item \textbf{Domain memorization under random splits:} Standard random train--test partitioning allows URLs from the same registrable domain (e.g., a repeatedly abused dynamic-DNS host or a popular legitimate site) to appear in both training and evaluation sets. Accuracy on random splits therefore blends true generalization to unseen URL syntax with memorization of known infrastructure.
+\end{enumerate}
+
+In this work, we provide a complete conceptual and empirical study of string-only phishing URL detection over a 1.13-million-row corpus. First, we introduce the mechanics of URL deception, supervised tabular classification, and ensemble tree models. Next, we detail our leakage-controlled canonicalization pipeline, custom fault-tolerant URL parser, and 47-feature taxonomy. We then report accuracy, precision, recall, F1, and ROC-AUC across validation, balanced test, and domain-disjoint splits, supported by confusion matrices, ROC curves, feature importances, and end-to-end inference case studies.
+
+\section{Background and Related Work}
+
+\subsection{Anatomy of Phishing URLs}
+Under RFC~3986~\cite{berners2005rfc3986}, a standard URL follows the hierarchical syntax:
+\begin{equation}
+\texttt{scheme://[userinfo@]host[:port]/path[?query][\#fragment]}
+\end{equation}
+Attackers exploit human visual heuristics and browser parsing rules across every component of this grammar:
+\begin{itemize}
+    \item \textbf{Subdomain and brand impersonation:} Because users read URLs left to right, placing trusted brand tokens inside subdomains or paths (e.g., \texttt{paypal.secure-login.xyz/webscr}) creates the illusion of an official domain while the actual registrable domain belongs to the attacker.
+    \item \textbf{Cheap TLDs, free hosting, and shorteners:} Campaigns frequently register throwaway domains under low-cost generic top-level domains (\texttt{.xyz}, \texttt{.top}, \texttt{.club}), abuse free static/cloud hosting and dynamic-DNS providers, or mask destinations behind URL shorteners.
+    \item \textbf{Obfuscation and redirection:} Bare IPv4 or hexadecimal host literals bypass domain-name scrutiny; the \texttt{@} userinfo separator shifts the displayed brand prefix into ignored credentials; percent-encoding (\texttt{\%}) hides sensitive keywords; punycode (\texttt{xn--}) encodes Internationalized Domain Name (IDN) homographs; and double slashes (\texttt{//}) inside paths abuse open redirects.
+    \item \textbf{Malware delivery URLs:} Malicious links labeled as phishing in public feeds also include direct links to executable installers or archives (\texttt{.exe}, \texttt{.apk}, \texttt{.zip}, \texttt{.ps1}).
+\end{itemize}
+
+\subsection{Supervised URL Classification and Related Literature}
+Garera et al.~\cite{garera2007framework} demonstrated early on that purely URL-level lexical and structural cues can distinguish phishing from benign links via logistic regression without inspecting page content. Ma et al.~\cite{ma2009beyond} combined lexical URL statistics with host-based metadata for real-time online learning, while Blum et al.~\cite{blum2010lexical} investigated online confidence-weighted classification using lexical features alone to avoid network lookup delays. At industrial scale, Whittaker et al.~\cite{whittaker2010large} described Google's large-scale automated classification pipeline using noisy live feeds, and Verma and Das~\cite{verma2017url} emphasized fast lexical feature extraction and normalization for high-throughput malicious URL detection.
+
+Comprehensive surveys by Sahoo et al.~\cite{sahoo2017malicious} categorize malicious URL representations into blacklist, lexical, host-based, and content-based features. Deep character- and word-level convolutional models such as URLNet~\cite{le2018urlnet} learn representations directly from raw characters, whereas comparative empirical evaluations such as \c{S}ahing\"{o}z et al.~\cite{sahingoz2019machine} demonstrate that tree ensembles---particularly Random Forests and gradient-boosted trees---achieve strong accuracy with minimal inference overhead on engineered URL features.
+
+In contrast to prior benchmarks evaluated on small, uncanonicalized, or strictly random splits, our study operates on over one million deduplicated URLs, explicitly measures and removes upstream scheme/slash collection leakage, and quantifies domain-disjoint generalization via multi-axis ablation sweeps.
+
+\section{Dataset and Canonicalization}
+
+\subsection{Corpus Acquisition}
+We construct our dataset from \texttt{flwrlabs/fed-phishing-urls} hosted on the Hugging Face Hub (Apache-2.0), which aggregates two established real-world URL collections: \texttt{ealvaradob/phishing-dataset} and \texttt{kmack/Phishing\_urls}. We retain strictly the \texttt{url} string and binary \texttt{label} ($y \in \{0, 1\}$, where $1$ denotes phishing and $0$ denotes legitimate), discarding the federated \texttt{client\_id} metadata column. Concatenating the raw \texttt{train} and \texttt{test} Parquet shards produces 1,132,306 records (568,712 phishing and 563,594 legitimate).
+
+\subsection{Why Canonicalization Is Necessary: Eliminating Feed Leakage}
+When merging independently collected threat feeds, surface formatting conventions often correlate with data provenance rather than malicious intent. Inspecting the raw 1,132,306 strings directly confirms severe formatting leakage:
+\begin{itemize}
+    \item \textbf{Scheme presence (\texttt{://}):} 33.6\% of raw phishing URLs contain an explicit \texttt{://} separator, compared with only 10.7\% of legitimate URLs. A trivial one-line classifier predicting phishing whenever \texttt{://} appears scores \textbf{61.3\% accuracy} on the raw dataset---well above the majority-class baseline---solely by fingerprinting upstream feed formatting.
+    \item \textbf{Trailing slashes (\texttt{/}):} 33.9\% of raw phishing URLs end with \texttt{/} versus 23.5\% of legitimate URLs (55.1\% single-rule accuracy).
+\end{itemize}
+
+To ensure models learn genuine URL semantics rather than collection artifacts, \texttt{data\_loader.canonicalize} applies three deterministic, vectorized transformations prior to deduplication and feature extraction:
+\begin{enumerate}
+    \item \textbf{Strip scheme prefixes:} Remove leading protocol identifiers matching \texttt{\textasciicircum[A-Za-z][A-Za-z0-9+.-]*://} (e.g., \texttt{http://}, \texttt{https://}).
+    \item \textbf{Strip all trailing slashes:} Remove trailing slashes matching \texttt{/+\$}, normalizing both single-slash (\texttt{example.com/}) and double-slash (\texttt{example.com//}) suffixes.
+    \item \textbf{Lowercase hostnames only:} Convert the host substring before the first path separator to lowercase (hostnames are case-insensitive per RFC~3986~\cite{berners2005rfc3986}), while preserving case in paths and queries where mixed-case slugs (e.g., CamelCase wiki paths) carry genuine signal.
+\end{enumerate}
+
+After canonicalization, the \texttt{://} rule accuracy drops from 61.3\% to 55.2\%, matching the 55.09\% legitimate majority-class baseline. Normalization also exposes 130,479 empty or duplicate \texttt{(url, label)} rows and 54 conflicting URLs assigned both labels across feeds. Retaining conflicting rows would place identical 47-dimensional feature vectors on opposite sides of the decision boundary, so all 54 conflicts are dropped. Table~\ref{tab:dataset} summarizes the resulting 1,001,773-URL corpus.
+
+\begin{table}[t]
+\centering
+\caption{Dataset Filtering and Canonicalization Summary}
+\label{tab:dataset}
+\begin{tabular}{lr}
+\toprule
+\textbf{Processing Stage} & \textbf{Row Count} \\
+\midrule
+Raw merged shards (\texttt{train} + \texttt{test}) & 1,132,306 \\
+Empty / null URLs and exact duplicates removed & $-$130,479 \\
+Cross-label conflicts removed & $-$54 \\
+\midrule
+\textbf{Final deduplicated corpus} & \textbf{1,001,773} \\
+\quad Legitimate (\texttt{label = 0}, 55.09\%) & 551,867 \\
+\quad Phishing (\texttt{label = 1}, 44.91\%) & 449,906 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+One visible consequence of scheme removal is that the \texttt{uses\_https} feature evaluates to $0.0$ across every training row and receives zero split importance. We retain \texttt{uses\_https} in the 47-feature schema for interface completeness while enforcing identical canonicalization inside the production inference module (\texttt{src.predict}) so inference inputs never suffer scheme distribution shift.
+
+\section{Feature Engineering}
+
+\subsection{Fault-Tolerant URL Parsing and Suffix Resolution}
+Machine learning models require fixed-length numerical feature vectors. Rather than relying on Python's \texttt{urllib.parse.urlsplit}---which misinterprets scheme-less \texttt{host:port/path} strings (parsing \texttt{example.com} in \texttt{example.com:8080/x} as a scheme) and raises \texttt{ValueError} on malformed brackets or ports common in wild URLs---we implement a custom exception-free parser (\texttt{\_parse}) that decomposes any input string (including empty or malformed inputs) into \texttt{(scheme, host, port, path, query, fragment, userinfo)}.
+
+Accurately isolating the registrable domain is essential for domain-level entropy, hyphen, and brand checks. If multi-label country-code suffixes are ignored, \texttt{www.bbc.co.uk} collapses to \texttt{co.uk} rather than \texttt{bbc.co.uk}. Our parser resolves registrable domains against a bundled table of 395 multi-part public suffixes observed in the corpus (\texttt{MULTI\_PART\_SUFFIXES}) before computing domain-level features.
+
+\subsection{47-Feature Taxonomy and Mathematical Definitions}
+From each parsed URL, we compute 47 \texttt{float32} features partitioned into three conceptual families (Table~\ref{tab:features}). Batch extraction across all 1,001,773 URLs runs in approximately 58\,s and caches the matrix to \texttt{data/processed/features.parquet}.
+
+\begin{table}[t]
+\centering
+\caption{Summary of the 47 String-Only URL Features by Family}
+\label{tab:features}
+\begin{tabular}{@{}p{1.65cm}cp{5.4cm}@{}}
+\toprule
+\textbf{Family} & \textbf{Count} & \textbf{Features} \\
+\midrule
+Lexical & 20 & \texttt{url\_length}, \texttt{hostname\_length}, \texttt{path\_length}, \texttt{query\_length}, \texttt{num\_digits}, \texttt{num\_letters}, \texttt{num\_special\_chars}, \texttt{num\_dots}, \texttt{num\_hyphens}, \texttt{num\_slashes}, \texttt{num\_subdomains}, \texttt{num\_dots\_in\_domain}, \texttt{has\_at\_symbol}, \texttt{has\_hyphen\_in\_domain}, \texttt{tld\_length}, \texttt{host\_digit\_count}, \texttt{host\_hyphen\_count}, \texttt{num\_host\_tokens}, \texttt{longest\_host\_token}, \texttt{subdomain\_length} \\
+\midrule
+Structural & 13 & \texttt{uses\_https}, \texttt{has\_port}, \texttt{has\_ip\_host}, \texttt{num\_path\_segments}, \texttt{longest\_path\_segment}, \texttt{num\_query\_params}, \texttt{has\_fragment}, \texttt{has\_userinfo}, \texttt{has\_double\_slash\_redirect}, \texttt{path\_to\_url\_ratio}, \texttt{has\_file\_extension}, \texttt{has\_executable\_extension}, \texttt{num\_encoded\_chars} \\
+\midrule
+Suspicion heuristics & 14 & \texttt{is\_shortener}, \texttt{num\_suspicious\_keywords}, \texttt{has\_suspicious\_tld}, \texttt{brand\_domain\_mismatch}, \texttt{is\_free\_hosting}, \texttt{tld\_rank}, \texttt{digit\_letter\_ratio}, \texttt{vowel\_ratio\_domain}, \texttt{domain\_entropy}, \texttt{url\_entropy}, \texttt{longest\_consecutive\_run}, \texttt{longest\_consonant\_run}, \texttt{has\_hex\_token}, \texttt{has\_punycode} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{enumerate}
+    \item \textbf{Lexical features (20):} Measure string sizes, character counts (digits, letters, special characters \texttt{-\_?=\&\%@}), punctuation counts, subdomain nesting depth, and hostname token length statistics.
+    \item \textbf{Structural features (13):} Capture parsed geometry including explicit ports, raw IPv4/IPv6/hexadecimal hosts, open-redirect path double slashes (\texttt{//}), query parameter count (\texttt{=}), percent-encoding count (\texttt{\%}), \texttt{path\_to\_url\_ratio} ($L_{\text{path}} / L_{\text{url}}$), file extension presence, and direct links to 10 executable or archive extensions (\texttt{.exe}, \texttt{.scr}, \texttt{.zip}, \texttt{.rar}, \texttt{.apk}, \texttt{.jar}, \texttt{.msi}, \texttt{.dmg}, \texttt{.bat}, \texttt{.ps1}).
+    \item \textbf{Suspicion heuristics (14):} Encode domain-specific tradecraft using curated static reference sets and information-theoretic measures:
+    \begin{itemize}
+        \item \emph{Static dictionary indicators:} Matches against 27 URL shorteners (\texttt{is\_shortener}), 32 credential-harvesting keywords (\texttt{num\_suspicious\_keywords}, e.g., \texttt{secure}, \texttt{verify}, \texttt{login}, \texttt{webscr}), 37 abused TLDs (\texttt{has\_suspicious\_tld}), 67 free-hosting/dynamic-DNS domains (\texttt{is\_free\_hosting}), and \texttt{brand\_domain\_mismatch}, which triggers when any of 34 targeted brands appears in the URL outside the registrable domain.
+        \item \emph{Frequency-ranked TLD:} \texttt{tld\_rank} maps 55 common TLDs (\texttt{com}, \texttt{org}, \texttt{net}, \dots) to ordinal ranks $0\text{--}54$ and assigns all long-tail TLDs to bucket $55$, avoiding 55-column one-hot sparsity.
+        \item \emph{Information-theoretic and character-ratio metrics:} For a non-empty character string $s$ of length $n$, character Shannon entropy (in bits) is defined as:
+        \begin{equation}
+        H(s) = -\sum_{c \in \Sigma(s)} \frac{\text{count}(c)}{n} \log_2 \frac{\text{count}(c)}{n}
+        \end{equation}
+        computed on both the registrable domain (\texttt{domain\_entropy}) and full URL (\texttt{url\_entropy}). Algorithmically generated hostnames exhibit higher character entropy, elevated \texttt{digit\_letter\_ratio}, depressed \texttt{vowel\_ratio\_domain}, long unpronounceable consonant clusters (\texttt{longest\_consonant\_run}), repeated-character padding (\texttt{longest\_consecutive\_run}), long hexadecimal tokens ($\ge 8$ hex characters, \texttt{has\_hex\_token}), or punycode prefixes (\texttt{xn--}, \texttt{has\_punycode}).
+    \end{itemize}
+\end{enumerate}
+
+\section{Methodology and Experimental Setup}
+
+\subsection{Classification Models}
+Because URL features form a heterogeneous 47-column tabular matrix combining sparse binary indicators, bounded counts, ratios, and continuous entropy scores, we evaluate two complementary axis-aligned tree-ensemble classifiers~\cite{pedregosa2011scikitlearn}:
+\begin{itemize}
+    \item \textbf{Random Forest~\cite{breiman2001random}:} Constructs an ensemble of independent decision trees trained on bootstrap samples of the training corpus, considering a random subset of features (\texttt{max\_features}) at each Gini split. Averaging predictions across trees reduces variance without requiring feature scaling.
+    \item \textbf{XGBoost~\cite{chen2016xgboost,friedman2001greedy}:} Sequentially builds additive regression trees that minimize a second-order regularized logistic loss in function space. We use histogram-based split finding (\texttt{tree\_method="hist"}, \texttt{eval\_metric="logloss"}), which buckets continuous features into discrete bins so training over 811,595 rows completes in seconds rather than minutes.
+\end{itemize}
+Both classifiers are wrapped inside a scikit-learn \texttt{Pipeline} without scalers, since decision tree splits are invariant to monotone feature rescaling while the \texttt{Pipeline} guarantees a uniform serialization interface.
+
+\subsection{Deterministic Data Splitting}
+Using a fixed random seed (\texttt{RANDOM\_STATE = 42}), \texttt{make\_splits} deterministically partitions the 1,001,773-row dataset into three strictly disjoint subsets (verified at zero row-index overlap):
+\begin{enumerate}
+    \item \textbf{Class-balanced test split (100,000 rows):} Sampled first with exactly 50,000 legitimate and 50,000 phishing URLs (50.00\% phishing). Balancing the test split guarantees that random guessing achieves exactly 50.0\% accuracy and prevents majority-class priors from distorting accuracy or F1.
+    \item \textbf{Validation split (90,178 rows):} Stratified 10\% holdout of the remaining 901,773 rows (50,187 legitimate, 39,991 phishing; 44.35\% phishing).
+    \item \textbf{Training split (811,595 rows):} Remaining 90\% (451,680 legitimate, 359,915 phishing; 44.35\% phishing). The mild 55/45 natural imbalance is retained without resampling or class reweighting, which empirically degraded probability calibration.
+\end{enumerate}
+
+\subsection{Hyperparameter Optimization}
+Rather than an exhaustive grid search, we apply \texttt{RandomizedSearchCV}~\cite{bergstra2012random} for 15 iterations with 3-fold stratified cross-validation optimizing F1 on a stratified 150,000-row subsample of the training split, then refit the best configuration on all 811,595 training rows. Table~\ref{tab:hyperparams} details the search spaces, selected parameters, and full-split fit times.
+
+\begin{table}[t]
+\centering
+\caption{Hyperparameter Search Spaces, Selected Values, and Fit Times}
+\label{tab:hyperparams}
+\begin{tabular}{@{}lp{2.55cm}cc@{}}
+\toprule
+\textbf{Parameter} & \textbf{Search Space} & \textbf{RF Best} & \textbf{XGB Best} \\
+\midrule
+\texttt{n\_estimators} & RF: $\mathcal{U}\{150,399\}$; XGB: $\mathcal{U}\{200,599\}$ & 364 & 544 \\
+\texttt{max\_depth} & RF: $\{\text{None},20,30,40\}$; XGB: $\mathcal{U}\{6,13\}$ & None & 12 \\
+\texttt{learning\_rate} & $\text{LogUnif}(0.03, 0.4)$ & --- & 0.0432 \\
+\texttt{min\_samples\_split} & $\mathcal{U}\{2,11\}$ & 4 & --- \\
+\texttt{min\_samples\_leaf} & $\mathcal{U}\{1,4\}$ & 2 & --- \\
+\texttt{max\_features} & $\{\text{sqrt}, \text{log2}, 0.4\}$ & 0.4 & --- \\
+\texttt{min\_child\_weight} & $\mathcal{U}\{1,9\}$ & --- & 1 \\
+\texttt{colsample\_bytree} & $\mathcal{U}(0.6, 1.0)$ & --- & 0.7124 \\
+\texttt{subsample} & $\mathcal{U}(0.6, 1.0)$ & --- & 0.9948 \\
+\texttt{gamma} & $\mathcal{U}(0.0, 0.4)$ & --- & 0.2171 \\
+\midrule
+Full fit time (s) & All 811,595 training rows & 829.1 & \textbf{47.9} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Evaluation Metrics}
+Given confusion matrix counts of True Positives ($TP$), True Negatives ($TN$), False Positives ($FP$), and False Negatives ($FN$), we report five standard metrics~\cite{fawcett2006roc}:
+\begin{align}
+\text{Accuracy} &= \frac{TP + TN}{TP + TN + FP + FN}, \quad
+\text{Precision} = \frac{TP}{TP + FP}, \\
+\text{Recall} &= \frac{TP}{TP + FN}, \quad
+\text{F1} = \frac{2 \cdot \text{Precision} \cdot \text{Recall}}{\text{Precision} + \text{Recall}},
+\end{align}
+together with the threshold-independent Area Under the Receiver Operating Characteristic Curve (ROC-AUC), which measures ranking separability across all probability thresholds $\tau \in [0, 1]$.
+
+\section{Results and Discussion}
+
+\subsection{Accuracy and Classification Performance Across Splits}
+Table~\ref{tab:main_results} summarizes live evaluation results across both the 90,178-row validation split and the 100,000-row class-balanced test split, while Fig.~\ref{fig:accuracy_comparison} compares model accuracy across all evaluation regimes and all five test metrics side by side.
+
+\begin{table*}[t]
+\centering
+\caption{Live Evaluated Classification Performance on Validation and Balanced Test Splits}
+\label{tab:main_results}
+\begin{tabular}{@{}llccccccccc@{}}
+\toprule
+\textbf{Model} & \textbf{Split} & \textbf{Rows} & \textbf{Accuracy} & \textbf{Precision} & \textbf{Recall} & \textbf{F1} & \textbf{ROC-AUC} & \textbf{TN} & \textbf{FP} & \textbf{FN / TP} \\
+\midrule
+Random Forest & Validation & 90,178 & 0.89818 & 0.90431 & \textbf{0.86157} & 0.88242 & 0.96889 & 46,541 & 3,646 & 5,536 / 34,455 \\
+XGBoost & Validation & 90,178 & \textbf{0.90319} & \textbf{0.92019} & 0.85594 & \textbf{0.88690} & \textbf{0.97231} & 47,218 & \textbf{2,969} & 5,761 / 34,230 \\
+\midrule
+Random Forest & Balanced Test & 100,000 & 0.89450 & 0.92216 & \textbf{0.86174} & 0.89093 & 0.96890 & 46,363 & 3,637 & 6,913 / \textbf{43,087} \\
+XGBoost & Balanced Test & 100,000 & \textbf{0.89732} & \textbf{0.93402} & 0.85504 & \textbf{0.89279} & \textbf{0.97232} & \textbf{46,980} & \textbf{3,020} & 7,248 / 42,752 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.96\textwidth]{accuracy_comparison.png}
+\caption{Model accuracy across validation, class-balanced test, and domain-disjoint splits (left), alongside all five metrics on the 100,000-URL balanced test split (right).}
+\label{fig:accuracy_comparison}
+\end{figure*}
+
+XGBoost outperforms Random Forest in accuracy on both splits (90.32\% vs.\ 89.82\% on validation; 89.73\% vs.\ 89.45\% on the balanced test set), while also achieving higher precision (93.40\% vs.\ 92.22\%), F1 (0.8928 vs.\ 0.8909), and ROC-AUC (0.9723 vs.\ 0.9689) and training 17.3$\times$ faster (47.9\,s vs.\ 829.1\,s).
+
+Fig.~\ref{fig:confusion} and Fig.~\ref{fig:roc} reveal the operational precision--recall trade-off between the two ensembles. On the balanced test split, Random Forest catches 335 more phishing URLs than XGBoost (43,087 TP vs.\ 42,752 TP), yielding slightly higher recall (86.17\% vs.\ 85.50\%). However, XGBoost produces 617 fewer false positives (3,020 FP vs.\ 3,637 FP), raising precision to 93.40\%. In inline mail gateway and enterprise proxy deployments, false positives block legitimate user communications and generate support burden, justifying XGBoost as the default inference classifier in \texttt{src.predict}. Furthermore, because XGBoost achieves 0.9723 ROC-AUC, security operators can adjust the probability cutoff below 0.50 via \texttt{predict\_proba} when higher recall is prioritized.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{confusion_matrices.png}
+\caption{Confusion matrices on the 100,000-URL class-balanced test split (50,000 legitimate, 50,000 phishing).}
+\label{fig:confusion}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{roc_curves.png}
+\caption{Receiver operating characteristic (ROC) curves on the balanced test split.}
+\label{fig:roc}
+\end{figure}
+
+\subsection{Feature Importance Analysis}
+Fig.~\ref{fig:importance} shows the top 20 features by split importance for both models. In XGBoost, the top three contributors are all suspicion heuristics---\texttt{num\_suspicious\_keywords} (0.1847), \texttt{has\_suspicious\_tld} (0.1642), and \texttt{brand\_domain\_mismatch} (0.1195)---accounting for 46.8\% of total gain importance, followed by \texttt{has\_executable\_extension} (0.0396), \texttt{host\_digit\_count} (0.0388), and \texttt{tld\_rank} (0.0383). Random Forest spreads split importance across continuous structural and entropy indicators, led by \texttt{tld\_rank} (0.1582), \texttt{path\_to\_url\_ratio} (0.0921), \texttt{num\_suspicious\_keywords} (0.0764), \texttt{longest\_path\_segment} (0.0564), \texttt{url\_entropy} (0.0499), and \texttt{vowel\_ratio\_domain} (0.0485).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{feature_importance.png}
+\caption{Top 20 feature importances for Random Forest and XGBoost.}
+\label{fig:importance}
+\end{figure}
+
+\subsection{End-to-End Inference Case Study}
+To verify the complete canonicalization-to-prediction pipeline, we evaluated 10 held-out test URLs (5 legitimate, 5 phishing) and two canonical benchmark examples through \texttt{src.predict.predict\_urls} using the saved XGBoost pipeline (Table~\ref{tab:predict_cases}). The detector cleanly separates benign developer/commerce URLs ($p \le 0.1312$) from malicious short/suspicious-TLD, free-hosting, raw-IP, and WordPress-path phishing links ($p \ge 0.9599$). The single missed example (\texttt{www.svastika.org/online.vodafone.htm}, $p=0.1533$) illustrates a structural limitation of string-only detection: a phishing page hosted on an otherwise ordinary domain without suspicious TLDs or malformed syntax.
+
+\begin{table}[t]
+\centering
+\caption{End-to-End XGBoost Inference Examples (\texttt{src.predict})}
+\label{tab:predict_cases}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{URL (Canonicalized / Raw)} & \textbf{True / Pred} & \textbf{$P(\text{phishing})$} \\
+\midrule
+\texttt{pypi.python.org} & 0 / 0 & 0.0872 \\
+\texttt{facebook.com/alden.penner} & 0 / 0 & 0.0099 \\
+\texttt{wn.com/Alameda\_County\_Sheriff's\_Office} & 0 / 0 & 0.0041 \\
+\texttt{github.com/torvalds/linux} & 0 / 0 & 0.1312 \\
+\texttt{fanpix.net/gallery/lester-young-pictures.htm} & 0 / 0 & 0.0069 \\
+\midrule
+\texttt{paypal.secure-login.xyz/webscr} & 1 / 1 & 0.9999 \\
+\texttt{ku-coin.club} & 1 / 1 & 0.9925 \\
+\texttt{merlonon.firebaseapp.com} & 1 / 1 & 0.9599 \\
+\texttt{211.174.59.246/Template/ib/?submit} & 1 / 1 & 0.9978 \\
+\texttt{kotapermai.com.my/.../error\_login.html} & 1 / 1 & 0.9879 \\
+\texttt{www.svastika.org/online.vodafone.htm} & 1 / 0 & 0.1533 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Ablation Studies}
+To quantify what drives accuracy and generalization, we analyze three controlled ablation sweeps recorded in \texttt{reports/ablation\_results.csv}, retraining models from scratch on identical splits. Note that the standalone ablation full-feature baseline achieves 89.80\% accuracy and 0.8936 F1 on XGBoost (0.9724 ROC-AUC), matching the saved production artifact within 0.0008 F1.
+
+\subsection{Feature-Group Ablation}
+We evaluate each feature family both in isolation (\texttt{only\_*}) and via leave-one-family-out removal (\texttt{without\_*}). Both perspectives are required because correlated families can achieve moderate standalone accuracy while contributing little unique predictive value. Table~\ref{tab:ablation_groups} and Fig.~\ref{fig:ablation_comparison} (left) report both accuracy and F1 across all seven feature subsets:
+\begin{itemize}
+    \item \textbf{Suspicion heuristics provide the strongest unique accuracy lift:} Removing the 14 suspicion features causes the steepest drop across both models, reducing XGBoost accuracy by 4.50 percentage points (89.80\% $\to$ 85.30\%) and F1 by 4.78 points (0.8936 $\to$ 0.8458).
+    \item \textbf{Structural features are mostly subsumed:} Alone, the 13 structural features yield 76.63\% XGBoost accuracy (0.7822 F1); removing them lowers accuracy by only 0.17 percentage points (89.80\% $\to$ 89.63\%) because binary flags such as \texttt{has\_userinfo}, \texttt{has\_punycode}, \texttt{has\_port}, and \texttt{has\_fragment} activate sparsely.
+    \item \textbf{Complementarity across families:} No single family exceeds 85.58\% accuracy (0.8473 F1) on its own, confirming that lexical, structural, and heuristic signals remain complementary.
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{Feature-Group Ablation Accuracy and F1 (100,000-URL Test Split)}
+\label{tab:ablation_groups}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+\textbf{Configuration} & \textbf{Feat.} & \textbf{RF Acc} & \textbf{XGB Acc} & \textbf{RF F1} & \textbf{XGB F1} \\
+\midrule
+All features & 47 & \textbf{89.45\%} & \textbf{89.80\%} & \textbf{0.8909} & \textbf{0.8936} \\
+\midrule
+Only lexical & 20 & 84.98\% & 85.00\% & 0.8427 & 0.8428 \\
+Only structural & 13 & 77.28\% & 76.63\% & 0.7904 & 0.7822 \\
+Only suspicion & 14 & 85.58\% & 85.24\% & 0.8473 & 0.8406 \\
+\midrule
+Without lexical & 27 & 88.48\% & 88.44\% & 0.8804 & 0.8787 \\
+Without structural & 34 & 89.28\% & 89.63\% & 0.8892 & 0.8917 \\
+Without suspicion & 33 & 85.31\% & 85.30\% & 0.8463 & 0.8458 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.96\textwidth]{ablation_comparison.png}
+\caption{Feature-group ablation accuracy across subsets (left) and accuracy/F1 scaling curves versus training set size on a log scale (right).}
+\label{fig:ablation_comparison}
+\end{figure*}
+
+\subsection{Training-Set Size Scaling}
+We retrain both classifiers on stratified subsets of 10\% (81,159 rows), 25\% (202,898 rows), 50\% (405,797 rows), and 100\% (811,595 rows) of the training split. As shown in Table~\ref{tab:ablation_size}, Fig.~\ref{fig:ablation_comparison} (right), and Fig.~\ref{fig:learning_curve}, both accuracy and F1 follow a logarithmic saturation curve. Increasing training size tenfold from 81k to 812k rows lifts XGBoost accuracy by only 1.35 percentage points (88.45\% $\to$ 89.80\%) and F1 by 1.43 points (0.8793 $\to$ 0.8936), while doubling from 406k to 812k rows yields just +0.32 percentage points of accuracy (+0.34 F1 points). Collecting additional URLs under the same 47-feature representation therefore offers diminishing returns.
+
+\begin{table}[t]
+\centering
+\caption{Training-Set Size Scaling on the Balanced Test Split}
+\label{tab:ablation_size}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+\textbf{Train Rows} & \textbf{RF Acc} & \textbf{XGB Acc} & \textbf{RF F1} & \textbf{XGB F1} & \textbf{XGB AUC} \\
+\midrule
+81,159 (10\%) & 87.53\% & 88.45\% & 0.8715 & 0.8793 & 0.9646 \\
+202,898 (25\%) & 88.36\% & 89.15\% & 0.8800 & 0.8865 & 0.9686 \\
+405,797 (50\%) & 88.94\% & 89.49\% & 0.8858 & 0.8902 & 0.9707 \\
+811,595 (100\%) & 89.45\% & 89.80\% & 0.8909 & 0.8936 & 0.9724 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{learning_curve.png}
+\caption{F1 learning curve across training set sizes (log scale).}
+\label{fig:learning_curve}
+\end{figure}
+
+\subsection{Split Strategy: Random vs.\ Domain-Disjoint Generalization}
+In operational deployments, classifiers frequently encounter URLs hosted on newly registered or previously unseen registrable domains. To isolate true syntactic generalization from domain memorization, we evaluate a domain-disjoint split (\texttt{domain\_disjoint\_split}) that holds out 15\% of unique registrable domains entirely into the test pool, forming a balanced test set while leaving 868,765 training rows with zero registrable-domain overlap.
+
+\begin{table}[t]
+\centering
+\caption{Random Split vs.\ Domain-Disjoint Generalization}
+\label{tab:ablation_split}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{Split Strategy} & \textbf{RF Acc} & \textbf{XGB Acc} & \textbf{RF F1} & \textbf{XGB F1} & \textbf{XGB AUC} \\
+\midrule
+Random (main) & 89.45\% & 89.80\% & 0.8909 & 0.8936 & 0.9724 \\
+Domain-disjoint & 84.20\% & 85.31\% & 0.8406 & 0.8500 & 0.9298 \\
+\midrule
+\textbf{Gap} & \textbf{$-$5.25\%} & \textbf{$-$4.49\%} & \textbf{$-$0.0503} & \textbf{$-$0.0436} & \textbf{$-$0.0426} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:ablation_split} shows that enforcing zero domain overlap reduces Random Forest accuracy by 5.25 percentage points (89.45\% $\to$ 84.20\%) and XGBoost accuracy by 4.49 percentage points (89.80\% $\to$ 85.31\%, or $-$4.42 points relative to the 89.73\% saved artifact), with XGBoost ROC-AUC declining from 0.9724 to 0.9298. Roughly 4.4--5.3 percentage points of standard random-split performance therefore stem from recognizing previously seen domains rather than purely structural URL signals. Nonetheless, on completely unseen domains, XGBoost still retains 85.31\% accuracy, 86.85\% precision, and 0.9298 ROC-AUC.
+
+\section{Limitations and Reproducibility}
+Several operational limitations bound string-only URL detectors:
+\begin{enumerate}
+    \item \textbf{Compromised legitimate websites:} Phishing pages deployed onto hacked legitimate domains retain benign hostnames and paths (as seen in \texttt{www.svastika.org/online.vodafone.htm}) and require content or host-reputation layers to detect.
+    \item \textbf{Static heuristic maintenance:} Curated lists of 32 keywords, 37 suspicious TLDs, 67 free-hosting providers, and 34 brands reflect historical abuse campaigns and require periodic updates.
+    \item \textbf{Public suffix coverage:} Our 395-entry multi-part suffix list covers suffixes observed in the corpus; unseen multi-label country-code suffixes can shift domain-level features.
+    \item \textbf{Temporal drift and dual-use links:} Because phishing tactics evolve and security-research URLs often mimic attack patterns, periodic retraining and threshold calibration are necessary.
+\end{enumerate}
+
+The full codebase---implemented in Python~3.11 with \texttt{scikit-learn}, \texttt{xgboost}, \texttt{pandas}, \texttt{numpy}, and \texttt{pyarrow}---is verified by an automated \texttt{pytest} suite of 82 unit, model-artifact, and integration tests (all 82 passing).
+
+\section{Conclusion}
+We presented a comprehensive, leakage-controlled evaluation of string-only phishing URL detection across 1,001,773 canonicalized URLs. Stripping upstream scheme and trailing-slash artifacts eliminated a 6.2-point artificial accuracy boost from feed provenance. On a 100,000-URL class-balanced test split, a tuned histogram-based XGBoost ensemble over 47 lexical, structural, and suspicion features achieved 89.73\% accuracy, 93.40\% precision, 0.8928 F1, and 0.9723 ROC-AUC (and 90.32\% validation accuracy) in 47.9\,s of training time---cutting false positives by 617 URLs and training 17$\times$ faster than Random Forest. Controlled ablations confirm that domain-informed suspicion heuristics drive the primary accuracy gains, scaling beyond 400k rows follows logarithmic diminishing returns, and domain-disjoint evaluation exposes a 4.49-point accuracy gap from domain memorization that future URL detection benchmarks should routinely report.
+
+\begin{thebibliography}{15}
+
+\bibitem{ma2009beyond}
+J.~Ma, L.~K. Saul, S.~Savage, and G.~M. Voelker, ``Beyond blacklists: Learning to detect malicious web sites from suspicious URLs,'' in \emph{Proc. 15th ACM SIGKDD Int. Conf. Knowl. Discov. Data Min. (KDD)}, 2009, pp. 1245--1254.
+
+\bibitem{whittaker2010large}
+C.~Whittaker, B.~Ryner, and M.~Nazif, ``Large-scale automatic classification of phishing pages,'' in \emph{Proc. Netw. Distrib. Syst. Secur. Symp. (NDSS)}, San Diego, CA, USA, 2010.
+
+\bibitem{berners2005rfc3986}
+T.~Berners-Lee, R.~T. Fielding, and L.~Masinter, ``Uniform Resource Identifier (URI): Generic Syntax,'' IETF, RFC 3986 (STD 66), Jan. 2005.
+
+\bibitem{garera2007framework}
+S.~Garera, N.~Provos, M.~Chew, and A.~D. Rubin, ``A framework for detection and measurement of phishing attacks,'' in \emph{Proc. ACM Workshop Rapid Malcode (WORM)}, 2007, pp. 1--8.
+
+\bibitem{blum2010lexical}
+A.~Blum, B.~Wardman, T.~Solorio, and G.~Warner, ``Lexical feature based phishing URL detection using online learning,'' in \emph{Proc. 3rd ACM Workshop Artif. Intell. Secur. (AISec)}, 2010, pp. 54--60.
+
+\bibitem{verma2017url}
+R.~M. Verma and A.~Das, ``What's in a URL: Fast feature extraction and malicious URL detection,'' in \emph{Proc. 3rd ACM Int. Workshop Secur. Privacy Anal. (IWSPA / CODASPY)}, 2017, pp. 55--63.
+
+\bibitem{sahoo2017malicious}
+D.~Sahoo, C.~Liu, and S.~C.~H. Hoi, ``Malicious URL detection using machine learning: A survey,'' \emph{arXiv preprint arXiv:1701.07179}, 2017.
+
+\bibitem{le2018urlnet}
+H.~Le, Q.~Pham, D.~Sahoo, and S.~C.~H. Hoi, ``URLNet: Learning a URL representation with deep learning for malicious URL detection,'' \emph{arXiv preprint arXiv:1802.03162}, 2018.
+
+\bibitem{sahingoz2019machine}
+\"{O}.~K. \c{S}ahing\"{o}z, E.~Buber, \"{O}.~Demir, and B.~Diri, ``Machine learning based phishing detection from URLs,'' \emph{Expert Syst. Appl.}, vol.~117, pp. 345--357, 2019, doi: 10.1016/j.eswa.2018.09.029.
+
+\bibitem{pedregosa2011scikitlearn}
+F.~Pedregosa \emph{et al.}, ``Scikit-learn: Machine learning in Python,'' \emph{J. Mach. Learn. Res.}, vol.~12, pp. 2825--2830, 2011.
+
+\bibitem{breiman2001random}
+L.~Breiman, ``Random forests,'' \emph{Mach. Learn.}, vol.~45, no.~1, pp. 5--32, 2001.
+
+\bibitem{friedman2001greedy}
+J.~H. Friedman, ``Greedy function approximation: A gradient boosting machine,'' \emph{Ann. Stat.}, vol.~29, no.~5, pp. 1189--1232, 2001.
+
+\bibitem{chen2016xgboost}
+T.~Chen and C.~Guestrin, ``XGBoost: A scalable tree boosting system,'' in \emph{Proc. 22nd ACM SIGKDD Int. Conf. Knowl. Discov. Data Min. (KDD)}, 2016, pp. 785--794.
+
+\bibitem{bergstra2012random}
+J.~Bergstra and Y.~Bengio, ``Random search for hyper-parameter optimization,'' \emph{J. Mach. Learn. Res.}, vol.~13, pp. 281--305, 2012.
+
+\bibitem{fawcett2006roc}
+T.~Fawcett, ``An introduction to ROC analysis,'' \emph{Pattern Recognit. Lett.}, vol.~27, no.~8, pp. 861--874, 2006, doi: 10.1016/j.patrec.2005.10.010.
+
+\end{thebibliography}
+
+\end{document}

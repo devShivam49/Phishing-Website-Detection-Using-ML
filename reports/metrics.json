@@ -1,0 +1,44 @@
+{
+  "test_split": {
+    "n": 100000,
+    "phishing_fraction": 0.5
+  },
+  "models": {
+    "random_forest": {
+      "accuracy": 0.89457,
+      "precision": 0.9232402977710081,
+      "recall": 0.8607,
+      "f1": 0.8908738989576972,
+      "roc_auc": 0.9691727938
+    },
+    "xgboost": {
+      "accuracy": 0.89714,
+      "precision": 0.9343745898411865,
+      "recall": 0.85428,
+      "f1": 0.8925340075642016,
+      "roc_auc": 0.9721558396000001
+    }
+  },
+  "confusion_matrices": {
+    "random_forest": [
+      [
+        46422,
+        3578
+      ],
+      [
+        6965,
+        43035
+      ]
+    ],
+    "xgboost": [
+      [
+        47000,
+        3000
+      ],
+      [
+        7286,
+        42714
+      ]
+    ]
+  }
+}

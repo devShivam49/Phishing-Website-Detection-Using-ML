@@ -1,0 +1,47 @@
+{
+  "random_forest": {
+    "best_params": {
+      "max_depth": 40,
+      "max_features": 0.4,
+      "min_samples_leaf": 2,
+      "min_samples_split": 4,
+      "n_estimators": 257
+    },
+    "fit_seconds": 284.5,
+    "validation": {
+      "accuracy": 0.8983787620040364,
+      "precision": 0.9053943873122748,
+      "recall": 0.86079367857768,
+      "f1": 0.882530892683177,
+      "roc_auc": 0.9691657696227711
+    },
+    "artifact": "models\\random_forest.joblib"
+  },
+  "xgboost": {
+    "best_params": {
+      "colsample_bytree": 0.7123738038749523,
+      "gamma": 0.2170784332632994,
+      "learning_rate": 0.04321677691743424,
+      "max_depth": 12,
+      "min_child_weight": 1,
+      "n_estimators": 544,
+      "subsample": 0.9947547746402069
+    },
+    "fit_seconds": 31.6,
+    "validation": {
+      "accuracy": 0.9025482933753244,
+      "precision": 0.9195192126704133,
+      "recall": 0.8550923957890525,
+      "f1": 0.8861363047421612,
+      "roc_auc": 0.9720733379667607
+    },
+    "artifact": "models\\xgboost.joblib"
+  },
+  "_meta": {
+    "n_train": 811595,
+    "n_val": 90178,
+    "n_test": 100000,
+    "n_features": 47,
+    "random_state": 42
+  }
+}
